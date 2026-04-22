@@ -1,0 +1,23 @@
+from backend.app.models.agent import Agent
+from backend.app.models.chat_message import ChatMessage
+from backend.app.models.chat_session import ChatSession
+from backend.app.models.import_job import ImportJob
+from backend.app.models.memory_evidence import MemoryEvidence
+from backend.app.models.memory_item import MemoryItem
+from backend.app.models.memory_revision import MemoryRevision
+from backend.app.models.persona_core import PersonaCore
+from backend.app.models.subject import Subject
+from backend.app.models.user import User
+
+__all__ = [
+    "Agent",
+    "ChatMessage",
+    "ChatSession",
+    "ImportJob",
+    "MemoryEvidence",
+    "MemoryItem",
+    "MemoryRevision",
+    "PersonaCore",
+    "Subject",
+    "User",
+]
