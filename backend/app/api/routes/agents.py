@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.db.session import get_db
 from backend.app.graphs.reflection.graph import build_reflection_graph
-from backend.app.models import Agent, ChatMessage, ChatSession, PersonaCore
+from backend.app.models import Agent, ChatMessage, ChatSession, PersonaCore, ProfileSnapshot, RelationshipState
 from backend.app.repositories.memory_repository import MemoryRepository
 from backend.app.schemas.agents import (
     AgentCloneRequest,
@@ -111,16 +111,37 @@ def get_agent_context(
             )
         )[-8:]
 
-    reflection_result = build_reflection_graph().invoke(
-        {
-            "agent_id": agent.id,
-            "session_id": active_session.id if active_session else None,
-            "recent_turns": [
-                {"role": message.role, "content": message.content}
-                for message in recent_messages
-            ],
+    stored_relationship = db.scalars(
+        select(RelationshipState).where(RelationshipState.agent_id == agent.id)
+    ).one_or_none()
+    stored_snapshot = db.scalars(
+        select(ProfileSnapshot).where(ProfileSnapshot.agent_id == agent.id)
+    ).one_or_none()
+
+    relationship_payload = None
+    profile_payload = None
+    if stored_relationship is not None and stored_snapshot is not None:
+        relationship_payload = {
+            "trust": stored_relationship.trust,
+            "intimacy": stored_relationship.intimacy,
         }
-    )
+        profile_payload = {
+            "summary": stored_snapshot.summary,
+            "memory_count": stored_snapshot.memory_count,
+        }
+    else:
+        reflection_result = build_reflection_graph().invoke(
+            {
+                "agent_id": agent.id,
+                "session_id": active_session.id if active_session else None,
+                "recent_turns": [
+                    {"role": message.role, "content": message.content}
+                    for message in recent_messages
+                ],
+            }
+        )
+        relationship_payload = reflection_result.get("relationship_state", {})
+        profile_payload = reflection_result.get("profile_snapshot", {})
 
     memory_repo = MemoryRepository(db)
     memory_items = memory_repo.list_for_persona(
@@ -138,7 +159,12 @@ def get_agent_context(
         persona_core_id=agent.persona_core_id,
         session_id=active_session.id if active_session else None,
         recent_turn_count=len(recent_messages),
-        relationship_state=RelationshipStateResponse(**reflection_result.get("relationship_state", {})),
-        profile_snapshot=ProfileSnapshotResponse(**reflection_result.get("profile_snapshot", {})),
+        relationship_state=RelationshipStateResponse(**relationship_payload),
+        profile_snapshot=ProfileSnapshotResponse(
+            **{
+                **profile_payload,
+                "memory_count": profile_payload.get("memory_count", len(sorted_memories)),
+            }
+        ),
         memory_items=[MemoryHit.model_validate(item) for item in sorted_memories],
     )

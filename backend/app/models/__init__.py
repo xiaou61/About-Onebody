@@ -6,6 +6,8 @@ from backend.app.models.memory_evidence import MemoryEvidence
 from backend.app.models.memory_item import MemoryItem
 from backend.app.models.memory_revision import MemoryRevision
 from backend.app.models.persona_core import PersonaCore
+from backend.app.models.profile_snapshot import ProfileSnapshot
+from backend.app.models.relationship_state import RelationshipState
 from backend.app.models.subject import Subject
 from backend.app.models.user import User
 
@@ -18,6 +20,8 @@ __all__ = [
     "MemoryItem",
     "MemoryRevision",
     "PersonaCore",
+    "ProfileSnapshot",
+    "RelationshipState",
     "Subject",
     "User",
 ]

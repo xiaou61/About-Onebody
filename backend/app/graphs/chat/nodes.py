@@ -4,13 +4,42 @@ from sqlalchemy.orm import Session
 
 from backend.app.graphs.chat.state import ChatState
 from backend.app.graphs.reflection.graph import build_reflection_graph
-from backend.app.models import Agent, ChatMessage, ChatSession, PersonaCore
+from backend.app.models import Agent, ChatMessage, ChatSession, PersonaCore, ProfileSnapshot, RelationshipState
+from backend.app.repositories.memory_repository import MemoryRepository
 from backend.app.services.adapters.fake_llm import FakeLLM
 from backend.app.services.memory.search import MemorySearchService
 from backend.app.services.prompt_builder import PromptBuilder
 
 
 prompt_builder = PromptBuilder()
+
+
+def upsert_runtime_state(
+    *,
+    db: Session,
+    agent_id: str,
+    session_id: str | None,
+    relationship_state: dict,
+    profile_snapshot: dict,
+) -> None:
+    stored_relationship = db.query(RelationshipState).filter(RelationshipState.agent_id == agent_id).one_or_none()
+    if stored_relationship is None:
+        stored_relationship = RelationshipState(agent_id=agent_id)
+
+    stored_relationship.session_id = session_id
+    stored_relationship.trust = float(relationship_state.get("trust", 0.0))
+    stored_relationship.intimacy = float(relationship_state.get("intimacy", 0.0))
+    db.add(stored_relationship)
+
+    stored_snapshot = db.query(ProfileSnapshot).filter(ProfileSnapshot.agent_id == agent_id).one_or_none()
+    if stored_snapshot is None:
+        stored_snapshot = ProfileSnapshot(agent_id=agent_id)
+
+    stored_snapshot.session_id = session_id
+    stored_snapshot.summary = str(profile_snapshot.get("summary", "最近对话较少"))
+    stored_snapshot.memory_count = int(profile_snapshot.get("memory_count", 0))
+    db.add(stored_snapshot)
+    db.commit()
 
 
 def derive_session_title(user_message: str) -> str:
@@ -121,6 +150,7 @@ def enqueue_reflection(state: ChatState) -> ChatState:
     runtime = state["runtime"]
     agent = runtime["agent"]
     memory_service: MemorySearchService = state["memory_service"]
+    db: Session = state["db"]
     reflection_graph = build_reflection_graph()
     reflection_state = reflection_graph.invoke(
         {
@@ -158,9 +188,23 @@ def enqueue_reflection(state: ChatState) -> ChatState:
         )
         indexed_memories.append(hit.model_dump())
 
+    memory_repo = MemoryRepository(db)
+    total_memory_count = len(
+        memory_repo.list_for_persona(persona_core_id=agent.persona_core_id, agent_id=agent.id)
+    )
+    profile_snapshot = dict(reflection_state.get("profile_snapshot", {}))
+    profile_snapshot["memory_count"] = total_memory_count
+    upsert_runtime_state(
+        db=db,
+        agent_id=agent.id,
+        session_id=state.get("session_id"),
+        relationship_state=reflection_state.get("relationship_state", {}),
+        profile_snapshot=profile_snapshot,
+    )
+
     state["reflection_result"] = {
         "relationship_state": reflection_state.get("relationship_state", {}),
-        "profile_snapshot": reflection_state.get("profile_snapshot", {}),
+        "profile_snapshot": profile_snapshot,
         "durable_memories": indexed_memories,
     }
     state["graph_meta"]["reflection_enqueued"] = True

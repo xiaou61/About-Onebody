@@ -6,7 +6,7 @@ from sqlalchemy.pool import StaticPool
 from backend.app.db.base import Base
 from backend.app.db.session import get_db
 from backend.app.main import app
-from backend.app.models import Agent, ImportJob, PersonaCore, Subject, User  # noqa: F401
+from backend.app.models import Agent, ImportJob, PersonaCore, ProfileSnapshot, RelationshipState, Subject, User  # noqa: F401
 
 
 @pytest.fixture
