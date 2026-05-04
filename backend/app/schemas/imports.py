@@ -57,6 +57,7 @@ class ImportJobInsightsResponse(BaseModel):
     persona_core_name: Optional[str] = None
     memory_count: int = 0
     evidence_count: int = 0
+    source_chunk_count: int = 0
     source_label: Optional[str] = None
     latest_excerpt: Optional[str] = None
     memory_type_counts: dict[str, int] = Field(default_factory=dict)

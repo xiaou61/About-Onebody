@@ -29,3 +29,4 @@ class ImportJob(Base):
 
     user = relationship("User")
     subject = relationship("Subject")
+    source_chunks = relationship("ImportSourceChunk", back_populates="import_job", cascade="all, delete-orphan")

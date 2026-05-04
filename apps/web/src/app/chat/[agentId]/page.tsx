@@ -1,11 +1,10 @@
-import { ChatComposer } from "../../../components/chat-composer";
 import { ChatInsightsPanel } from "../../../components/chat-insights-panel";
+import { ChatThread } from "../../../components/chat-thread";
 import { WorkspaceFrame } from "../../../components/workspace-frame";
 import {
   getAgentChatWorkspace,
   getModeLabel,
   getStatusLabel,
-  type ChatMessageRecord,
 } from "../../../lib/api";
 
 type ChatPageProps = {
@@ -13,7 +12,7 @@ type ChatPageProps = {
   searchParams?: Promise<{ session?: string }>;
 };
 
-const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
+const sessionTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "numeric",
   day: "numeric",
   hour: "2-digit",
@@ -21,38 +20,7 @@ const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
 });
 
 function formatChatTime(value: string): string {
-  return timeFormatter.format(new Date(value));
-}
-
-function renderTranscript(messages: ChatMessageRecord[], agentName: string) {
-  if (messages.length === 0) {
-    return (
-      <div className="empty-state">
-        <h4>还没有对谈记录</h4>
-        <p>先写下第一句，系统会从这里开始创建一个新的会话档案。</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="transcript-list">
-      {messages.map((message) => {
-        const isAssistant = message.role === "assistant";
-        return (
-          <article
-            key={message.id}
-            className={`transcript-entry${isAssistant ? " transcript-entry-assistant" : " transcript-entry-user"}`}
-          >
-            <div className="transcript-meta">
-              <strong className="transcript-label">{isAssistant ? agentName : "你"}</strong>
-              <span className="transcript-time">{formatChatTime(message.created_at)}</span>
-            </div>
-            <p className="transcript-content">{message.content}</p>
-          </article>
-        );
-      })}
-    </div>
-  );
+  return sessionTimeFormatter.format(new Date(value));
 }
 
 export default async function ChatPage({ params, searchParams }: ChatPageProps) {
@@ -154,7 +122,9 @@ export default async function ChatPage({ params, searchParams }: ChatPageProps) 
               <h3 className="panel-title">{activeSession?.title ?? "开始新的对谈"}</h3>
             </div>
             {activeSession?.last_message_at ? (
-              <span className="note-badge">最近更新于 {formatChatTime(activeSession.last_message_at)}</span>
+              <span className="note-badge">
+                最近更新于 {formatChatTime(activeSession.last_message_at)}
+              </span>
             ) : null}
           </div>
 
@@ -169,17 +139,22 @@ export default async function ChatPage({ params, searchParams }: ChatPageProps) 
             </p>
           </div>
 
-          {renderTranscript(workspace.messages, workspace.agent.name)}
-
-          <ChatComposer
+          <ChatThread
             agentId={workspace.agent.id}
-            sessionId={activeSession?.id}
+            agentName={workspace.agent.name}
+            initialMessages={workspace.messages}
+            initialSessionId={activeSession?.id}
             source={workspace.source}
           />
         </section>
 
         <section id="insights">
-          <ChatInsightsPanel context={workspace.context} personaCore={workspace.personaCore} />
+          <ChatInsightsPanel
+            context={workspace.context}
+            personaCore={workspace.personaCore}
+            graphHistory={workspace.graphHistory}
+            ragPreview={workspace.ragPreview}
+          />
         </section>
       </section>
     </WorkspaceFrame>

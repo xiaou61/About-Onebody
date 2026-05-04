@@ -15,5 +15,9 @@ class IngestionState(TypedDict, total=False):
     facts: List[Dict[str, Any]]
     style_samples: List[Dict[str, Any]]
     profile_traits: List[Dict[str, Any]]
-    memory_service: Any
     graph_meta: Dict[str, Any]
+
+
+class IngestionRuntimeContext(TypedDict, total=False):
+    memory_service: Any
+    memory_extractor: Any

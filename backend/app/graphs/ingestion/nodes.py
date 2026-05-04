@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Set
 
-from backend.app.graphs.ingestion.state import IngestionState
+from langgraph.runtime import Runtime
+
+from backend.app.graphs.ingestion.state import IngestionRuntimeContext, IngestionState
 from backend.app.services.extractors.memory_extractor import MemoryExtractor
 from backend.app.services.normalizers.chat_normalizer import ChatNormalizer
 
@@ -10,6 +12,13 @@ from backend.app.services.normalizers.chat_normalizer import ChatNormalizer
 chat_normalizer = ChatNormalizer()
 memory_extractor = MemoryExtractor()
 MAX_STYLE_SAMPLES = 8
+
+
+def update_graph_meta(state: IngestionState, **changes: object) -> dict[str, object]:
+    return {
+        **state.get("graph_meta", {}),
+        **changes,
+    }
 
 
 def build_subject_aliases(subject_name: str) -> Set[str]:
@@ -40,6 +49,8 @@ def build_fact_summary(fact: Dict[str, Any]) -> str:
         return f"{subject}喜欢{obj}"
     if predicate == "dislikes":
         return f"{subject}不喜欢{obj}"
+    if predicate == "habit":
+        return f"{subject}会{obj}"
     return f"{subject}与{obj}有关"
 
 
@@ -68,40 +79,59 @@ def build_evidence_refs(
 
 
 def register_import(state: IngestionState) -> IngestionState:
-    state["graph_meta"] = {
-        "job_id": state.get("job_id"),
-        "status": "registered",
+    return {
+        "graph_meta": {
+            "job_id": state.get("job_id"),
+            "status": "registered",
+            "stage_details": {
+                "source_name": state.get("source_name"),
+            },
+        }
     }
-    return state
 
 
 def normalize_source(state: IngestionState) -> IngestionState:
     payload = state.get("source_payload", [])
-    state["normalized_events"] = chat_normalizer.normalize(payload)
-    state["graph_meta"]["status"] = "normalized"
-    return state
+    return {
+        "normalized_events": chat_normalizer.normalize(payload),
+        "graph_meta": update_graph_meta(
+            state,
+            status="normalized",
+            stage_details={
+                "normalized_events": len(payload),
+            },
+        ),
+    }
 
 
 def segment_episodes(state: IngestionState) -> IngestionState:
     events = state.get("normalized_events", [])
-    state["episodes"] = [
-        {
-            "episode_type": "chat_turn",
-            "participants": event.get("participants", []),
-            "summary": event.get("content_text", ""),
-            "happened_at": event.get("happened_at"),
-            "source_type": event.get("source_type", "chat"),
-        }
-        for event in events
-    ]
-    state["graph_meta"]["status"] = "segmented"
-    return state
+    return {
+        "episodes": [
+            {
+                "episode_type": "chat_turn",
+                "participants": event.get("participants", []),
+                "summary": event.get("content_text", ""),
+                "happened_at": event.get("happened_at"),
+                "source_type": event.get("source_type", "chat"),
+            }
+            for event in events
+        ],
+        "graph_meta": update_graph_meta(
+            state,
+            status="segmented",
+            stage_details={
+                "episodes": len(events),
+            },
+        ),
+    }
 
 
-def extract_memories(state: IngestionState) -> IngestionState:
+def extract_memories(state: IngestionState, runtime: Runtime[IngestionRuntimeContext]) -> IngestionState:
     events = state.get("normalized_events", [])
-    facts = memory_extractor.extract_facts(events)
-    style_samples = memory_extractor.extract_style_samples(events)
+    extractor = runtime.context.get("memory_extractor") or memory_extractor
+    facts = extractor.extract_facts(events, subject_name=state.get("subject_name"))
+    style_samples = extractor.extract_style_samples(events)
     aliases = build_subject_aliases(state.get("subject_name", ""))
 
     matched_facts = [fact for fact in facts if is_subject_speaker(str(fact.get("subject", "")), aliases)]
@@ -126,11 +156,19 @@ def extract_memories(state: IngestionState) -> IngestionState:
             }
         )
 
-    state["facts"] = selected_facts
-    state["style_samples"] = deduped_samples[:MAX_STYLE_SAMPLES]
-    state["profile_traits"] = memory_extractor.extract_profile_traits(selected_facts)
-    state["graph_meta"]["status"] = "extracted"
-    return state
+    return {
+        "facts": selected_facts,
+        "style_samples": deduped_samples[:MAX_STYLE_SAMPLES],
+        "profile_traits": extractor.extract_profile_traits(selected_facts),
+        "graph_meta": update_graph_meta(
+            state,
+            status="extracted",
+            stage_details={
+                "facts": len(selected_facts),
+                "style_samples": len(deduped_samples[:MAX_STYLE_SAMPLES]),
+            },
+        ),
+    }
 
 
 def merge_conflicts(state: IngestionState) -> IngestionState:
@@ -142,14 +180,21 @@ def merge_conflicts(state: IngestionState) -> IngestionState:
             continue
         seen.add(key)
         merged.append(fact)
-    state["facts"] = merged
-    state["graph_meta"]["status"] = "merged"
-    return state
+    return {
+        "facts": merged,
+        "graph_meta": update_graph_meta(
+            state,
+            status="merged",
+            stage_details={
+                "facts": len(merged),
+            },
+        ),
+    }
 
 
-def persist_results(state: IngestionState) -> IngestionState:
+def persist_results(state: IngestionState, runtime: Runtime[IngestionRuntimeContext]) -> IngestionState:
     persisted_memories = []
-    memory_service = state.get("memory_service")
+    memory_service = runtime.context.get("memory_service")
 
     if memory_service is not None:
         for fact in state.get("facts", []):
@@ -220,21 +265,35 @@ def persist_results(state: IngestionState) -> IngestionState:
             )
             persisted_memories.append(hit.id)
 
-    state["graph_meta"]["persisted_counts"] = {
-        "episodes": len(state.get("episodes", [])),
-        "facts": len(state.get("facts", [])),
-        "style_samples": len(state.get("style_samples", [])),
-        "profile_traits": len(state.get("profile_traits", [])),
-        "memory_items": len(persisted_memories),
+    return {
+        "graph_meta": update_graph_meta(
+            state,
+            persisted_counts={
+                "episodes": len(state.get("episodes", [])),
+                "facts": len(state.get("facts", [])),
+                "style_samples": len(state.get("style_samples", [])),
+                "profile_traits": len(state.get("profile_traits", [])),
+                "memory_items": len(persisted_memories),
+            },
+            persisted_memory_ids=persisted_memories,
+            status="persisted",
+            stage_details={
+                "memory_items": len(persisted_memories),
+                "facts": len(state.get("facts", [])),
+                "style_samples": len(state.get("style_samples", [])),
+            },
+        )
     }
-    state["graph_meta"]["persisted_memory_ids"] = persisted_memories
-    state["graph_meta"]["status"] = "persisted"
-    return state
 
 
 def refresh_persona_core(state: IngestionState) -> IngestionState:
-    state["graph_meta"]["persona_refresh_needed"] = bool(
-        state.get("facts") or state.get("profile_traits")
-    )
-    state["graph_meta"]["status"] = "completed"
-    return state
+    return {
+        "graph_meta": update_graph_meta(
+            state,
+            persona_refresh_needed=bool(state.get("facts") or state.get("profile_traits")),
+            status="completed",
+            stage_details={
+                "persona_refresh_needed": bool(state.get("facts") or state.get("profile_traits")),
+            },
+        )
+    }

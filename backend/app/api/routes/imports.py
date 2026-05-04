@@ -3,8 +3,12 @@ from typing import Optional
 from fastapi import APIRouter, Depends, File, UploadFile, status
 from sqlalchemy.orm import Session
 
+from backend.app.api.graph_trace import build_graph_history_checkpoint_response
 from backend.app.core.config import get_settings
 from backend.app.db.session import get_db
+from backend.app.graphs.ingestion.graph import build_ingestion_graph
+from backend.app.graphs.runtime import build_graph_config, build_ingestion_thread_id
+from backend.app.schemas.chat import ChatGraphHistoryResponse
 from backend.app.schemas.imports import (
     CreateImportJobRequest,
     ImportJobInsightsResponse,
@@ -57,6 +61,26 @@ def get_import_job_insights(
     service: ImportJobService = Depends(get_import_job_service),
 ) -> ImportJobInsightsResponse:
     return service.get_job_insights(job_id)
+
+
+@router.get("/{job_id}/graph", response_model=ChatGraphHistoryResponse)
+def get_import_job_graph(
+    job_id: str,
+    service: ImportJobService = Depends(get_import_job_service),
+) -> ChatGraphHistoryResponse:
+    job = service.get_job(job_id)
+    graph = build_ingestion_graph()
+    thread_id = build_ingestion_thread_id(job.id)
+    config = build_graph_config(thread_id=thread_id)
+    current = graph.get_state(config)
+    history = list(graph.get_state_history(config))
+
+    return ChatGraphHistoryResponse(
+        session_id=job.id,
+        thread_id=thread_id,
+        current=build_graph_history_checkpoint_response(current),
+        history=[build_graph_history_checkpoint_response(item) for item in history],
+    )
 
 
 @router.post("/{job_id}/run", response_model=ImportJobResponse)

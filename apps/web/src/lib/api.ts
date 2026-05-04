@@ -116,6 +116,11 @@ export type ImportWorkspace = {
   activeSubjectId?: string;
 };
 
+export type ImportGraphWorkspace = {
+  source: DataSource;
+  graphHistory: ChatGraphHistoryRecord | null;
+};
+
 export type ChatSessionRecord = {
   id: string;
   agent_id: string;
@@ -133,6 +138,62 @@ export type ChatMessageRecord = {
   role: "user" | "assistant";
   content: string;
   created_at: string;
+};
+
+export type ChatStreamResult = {
+  session_id: string;
+  assistant_message: string;
+};
+
+export type ChatStreamHandlers = {
+  onSession?: (sessionId: string) => void;
+  onDelta?: (delta: string) => void;
+  onDone?: (result: ChatStreamResult) => void;
+};
+
+export type ChatGraphCheckpointRecord = {
+  node: string;
+  phase?: string | null;
+  status: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  duration_ms?: number | null;
+  [key: string]: unknown;
+};
+
+export type ChatGraphWarningRecord = {
+  code: string;
+  message: string;
+  level: string;
+  node?: string | null;
+};
+
+export type ChatGraphTraceRecord = {
+  status: string;
+  latest_node?: string | null;
+  stages: Record<string, ChatGraphCheckpointRecord>;
+  timeline: ChatGraphCheckpointRecord[];
+  warnings: ChatGraphWarningRecord[];
+  reflection_enqueued?: boolean | null;
+  reflection_status?: string | null;
+};
+
+export type ChatGraphHistoryCheckpointRecord = {
+  thread_id: string;
+  checkpoint_id?: string | null;
+  created_at?: string | null;
+  next_nodes: string[];
+  status: string;
+  latest_node?: string | null;
+  trace: ChatGraphTraceRecord;
+  values: Record<string, unknown>;
+};
+
+export type ChatGraphHistoryRecord = {
+  session_id: string;
+  thread_id: string;
+  current: ChatGraphHistoryCheckpointRecord;
+  history: ChatGraphHistoryCheckpointRecord[];
 };
 
 export type MemoryRecord = {
@@ -224,6 +285,49 @@ export type AgentContextRecord = {
   memory_items: MemoryRecord[];
 };
 
+export type AgentRagPreviewMemoryEvidenceRecord = {
+  label: string;
+  excerpt: string;
+  evidence_type: string;
+  created_at?: string | null;
+};
+
+export type AgentRagPreviewMemoryRecord = {
+  id: string;
+  memory_type: string;
+  summary: string;
+  importance: number;
+  confidence: number;
+  agent_id?: string | null;
+  created_at?: string | null;
+  evidences: AgentRagPreviewMemoryEvidenceRecord[];
+};
+
+export type AgentRagPreviewSourceChunkRecord = {
+  id: string;
+  source_name: string;
+  speaker: string;
+  content_text: string;
+  raw_timestamp?: string | null;
+  score: number;
+};
+
+export type AgentRagPreviewRecord = {
+  agent_id: string;
+  query: string;
+  retrieval_plan: {
+    original_query: string;
+    semantic_query: string;
+    keywords: string[];
+    expanded_queries: string[];
+    source: string;
+  };
+  memory_count: number;
+  source_chunk_count: number;
+  memories: AgentRagPreviewMemoryRecord[];
+  source_chunks: AgentRagPreviewSourceChunkRecord[];
+};
+
 export type AgentChatWorkspace = {
   source: DataSource;
   agent: AgentRecord;
@@ -232,6 +336,8 @@ export type AgentChatWorkspace = {
   activeSessionId?: string;
   messages: ChatMessageRecord[];
   context: AgentContextRecord;
+  graphHistory?: ChatGraphHistoryRecord | null;
+  ragPreview?: AgentRagPreviewRecord | null;
 };
 
 export type MemoryWorkspace = {
@@ -287,6 +393,93 @@ async function buildErrorMessage(response: Response, fallback: string): Promise<
   } catch {}
 
   return `${fallback}: ${response.status}`;
+}
+
+function parseSseBlock(block: string): { event?: string; data?: string } | null {
+  const lines = block
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    return null;
+  }
+
+  const payload: { event?: string; data?: string } = {};
+  for (const line of lines) {
+    if (line.startsWith("event:")) {
+      payload.event = line.slice("event:".length).trim();
+      continue;
+    }
+    if (line.startsWith("data:")) {
+      payload.data = line.slice("data:".length).trim();
+    }
+  }
+
+  return payload;
+}
+
+async function readChatEventStream(
+  response: Response,
+  handlers?: ChatStreamHandlers,
+): Promise<ChatStreamResult> {
+  if (!response.body) {
+    throw new Error("对话流没有返回可读取内容。");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let donePayload: ChatStreamResult | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+    buffer = buffer.replace(/\r\n/g, "\n");
+
+    let boundaryIndex = buffer.indexOf("\n\n");
+    while (boundaryIndex >= 0) {
+      const rawBlock = buffer.slice(0, boundaryIndex);
+      buffer = buffer.slice(boundaryIndex + 2);
+      const block = parseSseBlock(rawBlock);
+
+      if (block?.event && block.data) {
+        const parsed = JSON.parse(block.data) as Record<string, string>;
+
+        if (block.event === "session" && parsed.session_id) {
+          handlers?.onSession?.(parsed.session_id);
+        }
+
+        if (block.event === "delta" && parsed.delta) {
+          handlers?.onDelta?.(parsed.delta);
+        }
+
+        if (block.event === "done" && parsed.session_id && parsed.assistant_message) {
+          donePayload = {
+            session_id: parsed.session_id,
+            assistant_message: parsed.assistant_message,
+          };
+          handlers?.onDone?.(donePayload);
+        }
+
+        if (block.event === "error" && parsed.detail) {
+          throw new Error(parsed.detail);
+        }
+      }
+
+      boundaryIndex = buffer.indexOf("\n\n");
+    }
+
+    if (done) {
+      break;
+    }
+  }
+
+  if (!donePayload) {
+    throw new Error("对话流提前结束，没有收到完成事件。");
+  }
+
+  return donePayload;
 }
 
 function mockPersonaCores(): PersonaCoreOption[] {
@@ -743,6 +936,491 @@ function mockAgentContext(agent: AgentRecord, sessionId?: string): AgentContextR
   };
 }
 
+function mockAgentRagPreview(agent: AgentRecord, query: string): AgentRagPreviewRecord {
+  const memories = mockContextMemories(agent.id).slice(0, 2).map((memory, index) => ({
+    id: memory.id,
+    memory_type: memory.memory_type,
+    summary: memory.summary,
+    importance: memory.importance,
+    confidence: memory.confidence,
+    agent_id: memory.agent_id,
+    created_at: memory.created_at,
+    evidences: [
+      {
+        label: index === 0 ? "wechat-2024.txt · 她" : "session ledger",
+        excerpt:
+          index === 0
+            ? "我最喜欢海边，风一大一点我就会想多待一会儿。"
+            : "如果你真的想去海边，我们可以先从那张旧照片聊起。",
+        evidence_type: index === 0 ? "import_chunk" : "chat_message",
+        created_at: memory.created_at,
+      },
+    ],
+  }));
+
+  return {
+    agent_id: agent.id,
+    query,
+    retrieval_plan: {
+      original_query: query,
+      semantic_query: query,
+      keywords: ["海边", "旧照片", "安静"],
+      expanded_queries: [],
+      source: "local",
+    },
+    memory_count: memories.length,
+    source_chunk_count: 2,
+    memories,
+    source_chunks: [
+      {
+        id: `mock-source-${agent.id}-1`,
+        source_name: "wechat-2024.txt",
+        speaker: "她",
+        content_text: "我最喜欢海边，风一大一点我就会想多待一会儿。",
+        raw_timestamp: "2026-04-20 19:24",
+        score: 1.24,
+      },
+      {
+        id: `mock-source-${agent.id}-2`,
+        source_name: "session-ledger",
+        speaker: "assistant",
+        content_text: "如果你真的想去海边，我们可以先从那张旧照片聊起。",
+        raw_timestamp: "2026-04-21 08:34",
+        score: 0.92,
+      },
+    ],
+  };
+}
+
+function mockChatGraphHistory(agentId: string, sessionId: string): ChatGraphHistoryRecord {
+  const threadId = `chat:${agentId}:${sessionId}`;
+  return {
+    session_id: sessionId,
+    thread_id: threadId,
+    current: {
+      thread_id: threadId,
+      checkpoint_id: "mock-checkpoint-current",
+      created_at: "2026-04-21T08:34:00+00:00",
+      next_nodes: [],
+      status: "completed",
+      latest_node: "enqueue_reflection",
+      trace: {
+        status: "completed",
+        latest_node: "enqueue_reflection",
+        warnings: [
+          {
+            code: "empty_reflection_memories",
+            message: "反思流程已完成，但没有沉淀出新的长期记忆。",
+            level: "info",
+            node: "enqueue_reflection",
+          },
+        ],
+        reflection_enqueued: true,
+        reflection_status: "completed",
+        stages: {
+          retrieve_relevant_memory: {
+            node: "retrieve_relevant_memory",
+            status: "memory_retrieved",
+            duration_ms: 8,
+            memory_hits: 2,
+          },
+          generate_response: {
+            node: "generate_response",
+            status: "response_generated",
+            duration_ms: 34,
+            assistant_chars: 28,
+          },
+          persist_session_turn: {
+            node: "persist_session_turn",
+            status: "persisted",
+            duration_ms: 12,
+            persisted_messages: 2,
+          },
+          enqueue_reflection: {
+            node: "enqueue_reflection",
+            status: "completed",
+            duration_ms: 18,
+            reflection_status: "completed",
+            durable_memories: 1,
+          },
+        },
+        timeline: [
+          {
+            node: "retrieve_relevant_memory",
+            status: "memory_retrieved",
+            duration_ms: 8,
+            memory_hits: 2,
+          },
+          {
+            node: "generate_response",
+            status: "response_generated",
+            duration_ms: 34,
+            assistant_chars: 28,
+          },
+          {
+            node: "persist_session_turn",
+            status: "persisted",
+            duration_ms: 12,
+            persisted_messages: 2,
+          },
+          {
+            node: "enqueue_reflection",
+            status: "completed",
+            duration_ms: 18,
+            reflection_status: "completed",
+            durable_memories: 1,
+          },
+        ],
+      },
+      values: {
+        session_id: sessionId,
+        graph_meta: {
+          status: "completed",
+          latest_node: "enqueue_reflection",
+          reflection_enqueued: true,
+          reflection_status: "completed",
+          stages: {
+            retrieve_relevant_memory: {
+              node: "retrieve_relevant_memory",
+              status: "memory_retrieved",
+              duration_ms: 8,
+              memory_hits: 2,
+            },
+            generate_response: {
+              node: "generate_response",
+              status: "response_generated",
+              duration_ms: 34,
+              assistant_chars: 28,
+            },
+            persist_session_turn: {
+              node: "persist_session_turn",
+              status: "persisted",
+              duration_ms: 12,
+              persisted_messages: 2,
+            },
+            enqueue_reflection: {
+              node: "enqueue_reflection",
+              status: "completed",
+              duration_ms: 18,
+              reflection_status: "completed",
+              durable_memories: 1,
+            },
+          },
+        },
+        runtime: {
+          persona: { name: "关于她 · 基座" },
+        },
+      },
+    },
+    history: [
+      {
+        thread_id: threadId,
+        checkpoint_id: "mock-checkpoint-current",
+        created_at: "2026-04-21T08:34:00+00:00",
+        next_nodes: [],
+        status: "completed",
+        latest_node: "enqueue_reflection",
+        trace: {
+          status: "completed",
+          latest_node: "enqueue_reflection",
+          warnings: [
+            {
+              code: "empty_reflection_memories",
+              message: "反思流程已完成，但没有沉淀出新的长期记忆。",
+              level: "info",
+              node: "enqueue_reflection",
+            },
+          ],
+          stages: {
+            enqueue_reflection: {
+              node: "enqueue_reflection",
+              status: "completed",
+              duration_ms: 18,
+              reflection_status: "completed",
+              durable_memories: 1,
+            },
+          },
+          timeline: [
+            {
+              node: "enqueue_reflection",
+              status: "completed",
+              duration_ms: 18,
+              reflection_status: "completed",
+              durable_memories: 1,
+            },
+          ],
+          reflection_status: "completed",
+        },
+        values: {
+          graph_meta: {
+            status: "completed",
+            latest_node: "enqueue_reflection",
+            stages: {
+              enqueue_reflection: {
+                node: "enqueue_reflection",
+                status: "completed",
+                duration_ms: 18,
+                reflection_status: "completed",
+                durable_memories: 1,
+              },
+            },
+          },
+          session_id: sessionId,
+        },
+      },
+      {
+        thread_id: threadId,
+        checkpoint_id: "mock-checkpoint-persisted",
+        created_at: "2026-04-21T08:33:50+00:00",
+        next_nodes: ["enqueue_reflection"],
+        status: "persisted",
+        latest_node: "persist_session_turn",
+        trace: {
+          status: "persisted",
+          latest_node: "persist_session_turn",
+          warnings: [],
+          stages: {
+            persist_session_turn: {
+              node: "persist_session_turn",
+              status: "persisted",
+              duration_ms: 12,
+              persisted_messages: 2,
+            },
+          },
+          timeline: [
+            {
+              node: "persist_session_turn",
+              status: "persisted",
+              duration_ms: 12,
+              persisted_messages: 2,
+            },
+          ],
+        },
+        values: {
+          graph_meta: {
+            status: "persisted",
+            latest_node: "persist_session_turn",
+            stages: {
+              persist_session_turn: {
+                node: "persist_session_turn",
+                status: "persisted",
+                duration_ms: 12,
+                persisted_messages: 2,
+              },
+            },
+          },
+          session_id: sessionId,
+          assistant_message: "如果你真的想去海边，我们可以先从那张旧照片聊起。",
+        },
+      },
+      {
+        thread_id: threadId,
+        checkpoint_id: "mock-checkpoint-context",
+        created_at: "2026-04-21T08:33:20+00:00",
+        next_nodes: ["generate_response"],
+        status: "context_assembled",
+        latest_node: "assemble_prompt_context",
+        trace: {
+          status: "context_assembled",
+          latest_node: "assemble_prompt_context",
+          warnings: [],
+          stages: {
+            assemble_prompt_context: {
+              node: "assemble_prompt_context",
+              status: "context_assembled",
+              duration_ms: 8,
+              memory_hits: 2,
+            },
+          },
+          timeline: [
+            {
+              node: "assemble_prompt_context",
+              status: "context_assembled",
+              duration_ms: 8,
+              memory_hits: 2,
+            },
+          ],
+        },
+        values: {
+          graph_meta: {
+            status: "context_assembled",
+            latest_node: "assemble_prompt_context",
+            stages: {
+              assemble_prompt_context: {
+                node: "assemble_prompt_context",
+                status: "context_assembled",
+                duration_ms: 8,
+                memory_hits: 2,
+              },
+            },
+          },
+          relevant_memories: ["她喜欢海边", "对旧照片更有回应"],
+        },
+      },
+    ],
+  };
+}
+
+function mockImportGraphHistory(jobId: string): ChatGraphHistoryRecord {
+  const threadId = `ingestion:${jobId}`;
+  return {
+    session_id: jobId,
+    thread_id: threadId,
+    current: {
+      thread_id: threadId,
+      checkpoint_id: "mock-import-checkpoint-current",
+      created_at: "2026-04-21T09:12:00+00:00",
+      next_nodes: [],
+      status: "completed",
+      latest_node: "refresh_persona_core",
+      trace: {
+        status: "completed",
+        latest_node: "refresh_persona_core",
+        warnings: [],
+        stages: {
+          register_import: {
+            node: "register_import",
+            status: "registered",
+            duration_ms: 2,
+            source_name: "chat.txt",
+          },
+          normalize_source: {
+            node: "normalize_source",
+            status: "normalized",
+            duration_ms: 9,
+            normalized_events: 3,
+          },
+          extract_memories: {
+            node: "extract_memories",
+            status: "extracted",
+            duration_ms: 16,
+            facts: 2,
+            style_samples: 1,
+          },
+          persist_results: {
+            node: "persist_results",
+            status: "persisted",
+            duration_ms: 14,
+            memory_items: 3,
+          },
+          refresh_persona_core: {
+            node: "refresh_persona_core",
+            status: "completed",
+            duration_ms: 3,
+            persona_refresh_needed: true,
+          },
+        },
+        timeline: [
+          { node: "register_import", status: "registered", duration_ms: 2, source_name: "chat.txt" },
+          { node: "normalize_source", status: "normalized", duration_ms: 9, normalized_events: 3 },
+          { node: "extract_memories", status: "extracted", duration_ms: 16, facts: 2, style_samples: 1 },
+          { node: "persist_results", status: "persisted", duration_ms: 14, memory_items: 3 },
+          { node: "refresh_persona_core", status: "completed", duration_ms: 3, persona_refresh_needed: true },
+        ],
+      },
+      values: {
+        job_id: jobId,
+        graph_meta: {
+          status: "completed",
+          latest_node: "refresh_persona_core",
+          persisted_counts: {
+            episodes: 3,
+            facts: 2,
+            style_samples: 1,
+            profile_traits: 0,
+            memory_items: 3,
+          },
+        },
+      },
+    },
+    history: [
+      {
+        thread_id: threadId,
+        checkpoint_id: "mock-import-checkpoint-current",
+        created_at: "2026-04-21T09:12:00+00:00",
+        next_nodes: [],
+        status: "completed",
+        latest_node: "refresh_persona_core",
+        trace: {
+          status: "completed",
+          latest_node: "refresh_persona_core",
+          warnings: [],
+          stages: {
+            refresh_persona_core: {
+              node: "refresh_persona_core",
+              status: "completed",
+              duration_ms: 3,
+              persona_refresh_needed: true,
+            },
+          },
+          timeline: [{ node: "refresh_persona_core", status: "completed", duration_ms: 3, persona_refresh_needed: true }],
+        },
+        values: {
+          job_id: jobId,
+          graph_meta: { status: "completed", latest_node: "refresh_persona_core" },
+        },
+      },
+      {
+        thread_id: threadId,
+        checkpoint_id: "mock-import-checkpoint-persisted",
+        created_at: "2026-04-21T09:11:55+00:00",
+        next_nodes: ["refresh_persona_core"],
+        status: "persisted",
+        latest_node: "persist_results",
+        trace: {
+          status: "persisted",
+          latest_node: "persist_results",
+          warnings: [],
+          stages: {
+            persist_results: {
+              node: "persist_results",
+              status: "persisted",
+              duration_ms: 14,
+              memory_items: 3,
+            },
+          },
+          timeline: [{ node: "persist_results", status: "persisted", duration_ms: 14, memory_items: 3 }],
+        },
+        values: {
+          job_id: jobId,
+          graph_meta: {
+            status: "persisted",
+            latest_node: "persist_results",
+            persisted_counts: { memory_items: 3 },
+          },
+        },
+      },
+      {
+        thread_id: threadId,
+        checkpoint_id: "mock-import-checkpoint-extracted",
+        created_at: "2026-04-21T09:11:40+00:00",
+        next_nodes: ["merge_conflicts"],
+        status: "extracted",
+        latest_node: "extract_memories",
+        trace: {
+          status: "extracted",
+          latest_node: "extract_memories",
+          warnings: [],
+          stages: {
+            extract_memories: {
+              node: "extract_memories",
+              status: "extracted",
+              duration_ms: 16,
+              facts: 2,
+              style_samples: 1,
+            },
+          },
+          timeline: [{ node: "extract_memories", status: "extracted", duration_ms: 16, facts: 2, style_samples: 1 }],
+        },
+        values: {
+          job_id: jobId,
+          graph_meta: { status: "extracted", latest_node: "extract_memories" },
+        },
+      },
+    ],
+  };
+}
+
 export function getModeLabel(mode: string): string {
   if (mode === "original") {
     return "原貌";
@@ -905,6 +1583,20 @@ export async function listChatMessages(sessionId: string): Promise<ChatMessageRe
   });
 }
 
+export async function getChatGraphHistory(sessionId: string): Promise<ChatGraphHistoryRecord> {
+  return fetchJson<ChatGraphHistoryRecord>(`/api/chat/sessions/${sessionId}/graph`, {
+    cache: "no-store",
+    next: { revalidate: 0 },
+  });
+}
+
+export async function getImportGraphHistory(jobId: string): Promise<ChatGraphHistoryRecord> {
+  return fetchJson<ChatGraphHistoryRecord>(`/api/imports/${jobId}/graph`, {
+    cache: "no-store",
+    next: { revalidate: 0 },
+  });
+}
+
 export async function getAgentContext(
   agentId: string,
   sessionId?: string,
@@ -914,6 +1606,17 @@ export async function getAgentContext(
     cache: "no-store",
     next: { revalidate: 0 },
   });
+}
+
+export async function getAgentRagPreview(agentId: string, query: string): Promise<AgentRagPreviewRecord> {
+  const searchParams = new URLSearchParams({ query });
+  return fetchJson<AgentRagPreviewRecord>(
+    `/api/agents/${agentId}/rag-preview?${searchParams.toString()}`,
+    {
+      cache: "no-store",
+      next: { revalidate: 0 },
+    },
+  );
 }
 
 export async function listMemories(filters?: {
@@ -1076,21 +1779,39 @@ export async function getImportJobInsights(jobId: string): Promise<ImportJobInsi
   });
 }
 
+export async function streamChatMessage(
+  payload: {
+    agentId: string;
+    message: string;
+    sessionId?: string;
+  },
+  handlers?: ChatStreamHandlers,
+): Promise<ChatStreamResult> {
+  const response = await fetch(withBaseUrl(`/api/chat/${payload.agentId}/stream`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify({
+      message: payload.message,
+      session_id: payload.sessionId,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(await buildErrorMessage(response.clone(), "对话流启动失败"));
+  }
+
+  return readChatEventStream(response, handlers);
+}
+
 export async function sendChatMessage(payload: {
   agentId: string;
   message: string;
   sessionId?: string;
-}): Promise<{ session_id: string; assistant_message: string }> {
-  return fetchJson<{ session_id: string; assistant_message: string }>(
-    `/api/chat/${payload.agentId}/stream`,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        message: payload.message,
-        session_id: payload.sessionId,
-      }),
-    },
-  );
+}): Promise<ChatStreamResult> {
+  return streamChatMessage(payload);
 }
 
 export async function getAgentChatWorkspace(
@@ -1104,10 +1825,15 @@ export async function getAgentChatWorkspace(
       listChatSessions(agentId),
     ]);
     const activeSessionId = requestedSessionId ?? sessions[0]?.id;
-    const [messages, context] = await Promise.all([
+    const [messages, context, graphHistory] = await Promise.all([
       activeSessionId ? listChatMessages(activeSessionId) : Promise.resolve([]),
       getAgentContext(agent.id, activeSessionId),
+      activeSessionId ? getChatGraphHistory(activeSessionId) : Promise.resolve(null),
     ]);
+    const latestUserMessage = [...messages].reverse().find((message) => message.role === "user")?.content;
+    const ragPreview = latestUserMessage
+      ? await getAgentRagPreview(agent.id, latestUserMessage).catch(() => null)
+      : null;
     return {
       source: "live",
       agent,
@@ -1116,6 +1842,8 @@ export async function getAgentChatWorkspace(
       activeSessionId,
       messages,
       context,
+      graphHistory,
+      ragPreview,
     };
   } catch {
     const agents = mockAgents();
@@ -1124,6 +1852,7 @@ export async function getAgentChatWorkspace(
     const sessions = mockChatSessions(agent.id);
     const activeSessionId = requestedSessionId ?? sessions[0]?.id;
     const messages = activeSessionId ? mockChatMessages(activeSessionId) : [];
+    const latestUserMessage = [...messages].reverse().find((message) => message.role === "user")?.content;
     return {
       source: "fallback",
       agent,
@@ -1132,6 +1861,8 @@ export async function getAgentChatWorkspace(
       activeSessionId,
       messages,
       context: mockAgentContext(agent, activeSessionId),
+      graphHistory: activeSessionId ? mockChatGraphHistory(agent.id, activeSessionId) : null,
+      ragPreview: latestUserMessage ? mockAgentRagPreview(agent, latestUserMessage) : null,
     };
   }
 }
@@ -1171,6 +1902,20 @@ export async function getImportJobInsightsWorkspace(
     return {
       source: "fallback",
       insights: mockImportJobInsights(jobId) ?? null,
+    };
+  }
+}
+
+export async function getImportJobGraphHistoryWorkspace(jobId: string): Promise<ImportGraphWorkspace> {
+  try {
+    return {
+      source: "live",
+      graphHistory: await getImportGraphHistory(jobId),
+    };
+  } catch {
+    return {
+      source: "fallback",
+      graphHistory: mockImportGraphHistory(jobId),
     };
   }
 }

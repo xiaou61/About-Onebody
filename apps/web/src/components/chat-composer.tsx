@@ -1,23 +1,35 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useState } from "react";
 
-import { sendChatMessage, type DataSource } from "../lib/api";
+import { streamChatMessage, type ChatStreamResult, type DataSource } from "../lib/api";
 
 type ChatComposerProps = {
   agentId: string;
   sessionId?: string;
   source: DataSource;
+  onStreamStart?: (message: string) => void;
+  onStreamDelta?: (delta: string) => void;
+  onStreamComplete?: (payload: ChatStreamResult) => void;
+  onStreamError?: () => void;
 };
 
-export function ChatComposer({ agentId, sessionId, source }: ChatComposerProps) {
+export function ChatComposer({
+  agentId,
+  sessionId,
+  source,
+  onStreamStart,
+  onStreamDelta,
+  onStreamComplete,
+  onStreamError,
+}: ChatComposerProps) {
   const router = useRouter();
   const draftStorageKey = `about-her:chat-draft:${agentId}:${sessionId ?? "new"}`;
   const [message, setMessage] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [draftReady, setDraftReady] = useState(false);
-  const [isPending, startTransition] = useTransition();
+  const [isStreaming, setIsStreaming] = useState(false);
 
   useEffect(() => {
     const storedDraft = window.localStorage.getItem(draftStorageKey);
@@ -53,21 +65,35 @@ export function ChatComposer({ agentId, sessionId, source }: ChatComposerProps) 
     }
 
     setFeedback(null);
-    startTransition(async () => {
+    setIsStreaming(true);
+    onStreamStart?.(trimmed);
+    window.localStorage.removeItem(draftStorageKey);
+    setMessage("");
+
+    void (async () => {
       try {
-        const response = await sendChatMessage({
-          agentId,
-          message: trimmed,
-          sessionId,
-        });
-        window.localStorage.removeItem(draftStorageKey);
-        setMessage("");
+        const response = await streamChatMessage(
+          {
+            agentId,
+            message: trimmed,
+            sessionId,
+          },
+          {
+            onDelta: (delta) => {
+              onStreamDelta?.(delta);
+            },
+          },
+        );
+        onStreamComplete?.(response);
         router.replace(`/chat/${agentId}?session=${response.session_id}`);
         router.refresh();
       } catch (error) {
+        onStreamError?.();
         setFeedback(error instanceof Error ? error.message : "发送失败，请稍后再试。");
+      } finally {
+        setIsStreaming(false);
       }
-    });
+    })();
   }
 
   function handleComposerKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -110,8 +136,8 @@ export function ChatComposer({ agentId, sessionId, source }: ChatComposerProps) 
             <span className="composer-shortcut">Ctrl / Cmd + Enter 发送</span>
           </div>
         </div>
-        <button className="primary-button" type="submit" disabled={isPending || !message.trim()}>
-          {isPending ? "正在写入..." : "写入这段对话"}
+        <button className="primary-button" type="submit" disabled={isStreaming || !message.trim()}>
+          {isStreaming ? "正在生成..." : "写入这段对话"}
         </button>
       </div>
     </form>

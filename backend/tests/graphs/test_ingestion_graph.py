@@ -1,4 +1,5 @@
 from backend.app.graphs.ingestion.graph import build_ingestion_graph
+from backend.app.graphs.runtime import build_graph_config, build_ingestion_thread_id
 
 
 def test_ingestion_graph_creates_episode_and_fact() -> None:
@@ -14,7 +15,9 @@ def test_ingestion_graph_creates_episode_and_fact() -> None:
                     "timestamp": "2024-05-01T10:00:00Z",
                 }
             ],
-        }
+        },
+        config=build_graph_config(thread_id=build_ingestion_thread_id("job-1")),
+        context={"memory_service": None},
     )
 
     assert len(state["episodes"]) == 1

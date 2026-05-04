@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import re
@@ -6,13 +7,16 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
+from backend.app.core.config import get_settings
 from backend.app.graphs.ingestion.graph import build_ingestion_graph
+from backend.app.graphs.runtime import build_graph_config, build_ingestion_thread_id
 from backend.app.models.import_job import ImportJob
+from backend.app.models.import_source_chunk import ImportSourceChunk
 from backend.app.models.memory_evidence import MemoryEvidence
 from backend.app.models.memory_item import MemoryItem
 from backend.app.models.persona_core import PersonaCore
@@ -24,7 +28,12 @@ from backend.app.schemas.imports import (
     ImportJobMemoryPreviewResponse,
 )
 from backend.app.services.memory.search import MemorySearchService
+from backend.app.services.memory.source_chunk_search import SourceChunkSearchService
+from backend.app.services.adapters.factory import build_memory_extractor
 from backend.app.services.storage.local_fs import LocalFileStorageProvider
+from backend.app.services.vector.embeddings import build_embedding_provider
+from backend.app.services.vector.source_chunk_index import build_source_chunk_index
+from backend.app.services.vector.qdrant_client import build_memory_index
 from backend.app.repositories.memory_repository import MemoryRepository
 
 
@@ -115,6 +124,14 @@ class ImportJobService:
                 .order_by(MemoryEvidence.created_at.desc())
             ).all()
         )
+        source_chunk_count = int(
+            self.db.scalar(
+                select(func.count())
+                .select_from(ImportSourceChunk)
+                .where(ImportSourceChunk.import_job_id == job.id)
+            )
+            or 0
+        )
 
         evidences = [row[0] for row in evidence_rows]
         memory_rows = [row[1] for row in evidence_rows]
@@ -161,6 +178,7 @@ class ImportJobService:
             persona_core_name=persona_core.name if persona_core is not None else None,
             memory_count=len(unique_memories),
             evidence_count=len(evidences),
+            source_chunk_count=source_chunk_count,
             source_label=latest_evidence.label if latest_evidence is not None else None,
             latest_excerpt=latest_evidence.excerpt if latest_evidence is not None else None,
             memory_type_counts=memory_type_counts,
@@ -229,6 +247,18 @@ class ImportJobService:
         source_payload = self.load_source_payload(job, default_speaker=subject.name or "她")
         if not source_payload:
             raise HTTPException(status_code=400, detail="导入内容为空，或暂不支持当前文件结构")
+        self.persist_source_chunks(job=job, source_payload=source_payload)
+        settings = get_settings()
+        embedding_provider = build_embedding_provider(settings)
+        memory_repo = MemoryRepository(self.db)
+        SourceChunkSearchService(
+            repo=memory_repo,
+            embedding_provider=embedding_provider,
+            vector_index=build_source_chunk_index(settings, embedding_provider=embedding_provider),
+            default_limit=settings.rag_source_chunk_limit,
+            scan_limit=settings.rag_source_chunk_scan_limit,
+            candidate_multiplier=settings.rag_source_chunk_candidate_multiplier,
+        ).index_chunks(memory_repo.list_source_chunks_for_import_job(import_job_id=job.id))
 
         job.status = "processing"
         self.db.add(job)
@@ -246,8 +276,17 @@ class ImportJobService:
                     "subject_name": subject.name,
                     "source_name": job.original_filename or Path(job.source_path).name,
                     "source_payload": source_payload,
-                    "memory_service": MemorySearchService(MemoryRepository(self.db)),
-                }
+                },
+                config=build_graph_config(thread_id=build_ingestion_thread_id(job.id)),
+                context={
+                    "memory_service": MemorySearchService(
+                        MemoryRepository(self.db),
+                        vector_index=build_memory_index(settings, embedding_provider=embedding_provider),
+                        default_limit=settings.rag_memory_limit,
+                        evidence_limit_per_memory=settings.rag_evidence_limit_per_memory,
+                    ),
+                    "memory_extractor": build_memory_extractor(settings),
+                },
             )
         except HTTPException:
             self.mark_job_failed(job)
@@ -291,6 +330,68 @@ class ImportJobService:
             .order_by(PersonaCore.is_active.desc(), PersonaCore.name.asc())
         )
         return self.db.scalars(query).first()
+
+    def persist_source_chunks(self, *, job: ImportJob, source_payload: list[dict[str, Any]]) -> int:
+        existing_hashes = set(
+            self.db.scalars(
+                select(ImportSourceChunk.content_hash)
+                .where(ImportSourceChunk.import_job_id == job.id)
+            )
+        )
+        inserted = 0
+        for index, row in enumerate(source_payload):
+            text = str(row.get("text") or "").strip()
+            if not text:
+                continue
+
+            speaker = str(row.get("speaker") or "unknown").strip() or "unknown"
+            timestamp = row.get("timestamp")
+            source_name = str(row.get("source_name") or job.original_filename or "导入资料")
+            content_hash = self.build_source_chunk_hash(
+                source_name=source_name,
+                speaker=speaker,
+                timestamp=timestamp,
+                text=text,
+            )
+            if content_hash in existing_hashes:
+                continue
+
+            existing_hashes.add(content_hash)
+            self.db.add(
+                ImportSourceChunk(
+                    import_job_id=job.id,
+                    user_id=job.user_id,
+                    subject_id=job.subject_id,
+                    chunk_index=index,
+                    content_hash=content_hash,
+                    source_name=source_name,
+                    speaker=speaker,
+                    content_text=text,
+                    raw_timestamp=str(timestamp) if timestamp is not None else None,
+                )
+            )
+            inserted += 1
+
+        self.db.commit()
+        return inserted
+
+    def build_source_chunk_hash(
+        self,
+        *,
+        source_name: str,
+        speaker: str,
+        timestamp: Any,
+        text: str,
+    ) -> str:
+        raw = "\n".join(
+            [
+                source_name.strip(),
+                speaker.strip(),
+                str(timestamp or "").strip(),
+                " ".join(text.split()),
+            ]
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def load_source_payload(self, job: ImportJob, default_speaker: str) -> list[dict[str, Any]]:
         if not job.source_path:

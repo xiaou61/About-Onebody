@@ -7,12 +7,15 @@ name = "about-her"
 version = "0.1.0"
 description = "About Her backend and workspace"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
     "alembic>=1.13,<2.0",
     "fastapi>=0.115,<1.0",
+    "langgraph>=1.1,<2.0",
+    "openai>=1.75,<2.0",
     "pydantic>=2.8,<3.0",
     "python-multipart>=0.0.9,<1.0",
+    "qdrant-client>=1.13,<2.0",
     "sqlalchemy>=2.0,<3.0",
     "uvicorn[standard]>=0.30,<1.0",
 ]

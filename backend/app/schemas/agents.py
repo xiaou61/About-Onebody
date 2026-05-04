@@ -66,3 +66,41 @@ class AgentContextResponse(BaseModel):
     relationship_state: RelationshipStateResponse
     profile_snapshot: ProfileSnapshotResponse
     memory_items: list[MemoryHit]
+
+
+class AgentRagPreviewMemoryEvidenceResponse(BaseModel):
+    label: str
+    excerpt: str
+    evidence_type: str
+    created_at: Optional[datetime] = None
+
+
+class AgentRagPreviewMemoryResponse(MemoryHit):
+    evidences: list[AgentRagPreviewMemoryEvidenceResponse] = Field(default_factory=list)
+
+
+class AgentRagPreviewSourceChunkResponse(BaseModel):
+    id: str
+    source_name: str
+    speaker: str
+    content_text: str
+    raw_timestamp: Optional[str] = None
+    score: float
+
+
+class AgentRagPreviewPlanResponse(BaseModel):
+    original_query: str
+    semantic_query: str
+    keywords: list[str]
+    expanded_queries: list[str]
+    source: str
+
+
+class AgentRagPreviewResponse(BaseModel):
+    agent_id: str
+    query: str
+    retrieval_plan: AgentRagPreviewPlanResponse
+    memory_count: int
+    source_chunk_count: int
+    memories: list[AgentRagPreviewMemoryResponse]
+    source_chunks: list[AgentRagPreviewSourceChunkResponse]

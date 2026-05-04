@@ -36,5 +36,6 @@ class MemoryItem(Base):
     subject = relationship("Subject")
     persona_core = relationship("PersonaCore")
     agent = relationship("Agent")
+    embeddings = relationship("MemoryEmbedding", back_populates="memory", cascade="all, delete-orphan")
     evidences = relationship("MemoryEvidence", back_populates="memory", cascade="all, delete-orphan")
     revisions = relationship("MemoryRevision", back_populates="memory", cascade="all, delete-orphan")

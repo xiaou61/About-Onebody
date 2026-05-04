@@ -1,8 +1,10 @@
+import { GraphTracePanel } from "../../components/graph-trace-panel";
 import { ImportIntakeForm } from "../../components/import-intake-form";
 import { ImportJobInsights } from "../../components/import-job-insights";
 import { ImportRunButton } from "../../components/import-run-button";
 import { WorkspaceFrame } from "../../components/workspace-frame";
 import {
+  getImportJobGraphHistoryWorkspace,
   getImportJobInsightsWorkspace,
   getImportSourceLabel,
   getImportStatusLabel,
@@ -33,7 +35,13 @@ export default async function ImportsPage({ searchParams }: ImportsPageProps) {
     workspace.subjects.find((item) => item.id === workspace.activeSubjectId) ?? workspace.subjects[0];
   const highlightedJob =
     workspace.importJobs.find((item) => item.id === resolvedSearchParams?.job) ?? workspace.importJobs[0];
-  const importInsights = highlightedJob ? (await getImportJobInsightsWorkspace(highlightedJob.id)).insights : null;
+  const [importInsightsWorkspace, importGraphWorkspace] = highlightedJob
+    ? await Promise.all([
+        getImportJobInsightsWorkspace(highlightedJob.id),
+        getImportJobGraphHistoryWorkspace(highlightedJob.id),
+      ])
+    : [{ source: workspace.source, insights: null }, { source: workspace.source, graphHistory: null }];
+  const importInsights = importInsightsWorkspace.insights;
 
   return (
     <WorkspaceFrame
@@ -150,12 +158,24 @@ export default async function ImportsPage({ searchParams }: ImportsPageProps) {
       </section>
 
       {highlightedJob ? (
-        <ImportJobInsights
-          job={highlightedJob}
-          insights={importInsights}
-          focusedMemoryId={focusedMemoryId}
-          showFocusedMemoryHint={showFocusedMemoryHint}
-        />
+        <>
+          <ImportJobInsights
+            job={highlightedJob}
+            insights={importInsights}
+            focusedMemoryId={focusedMemoryId}
+            showFocusedMemoryHint={showFocusedMemoryHint}
+          />
+
+          <GraphTracePanel
+            className="panel import-trace-panel"
+            graphHistory={importGraphWorkspace.graphHistory}
+            eyebrow="Ingestion Trace"
+            title="导入轨迹"
+            emptyTitle="还没有导入图状态"
+            emptyCopy="这次导入还没真正跑过图流程，所以这里暂时没有 checkpoint 轨迹。"
+            summaryCopy="这里记录的是这次导入任务在 LangGraph ingestion 链路里的 checkpoint 历史，方便核对资料是如何被标准化、提取并写入的。"
+          />
+        </>
       ) : null}
     </WorkspaceFrame>
   );

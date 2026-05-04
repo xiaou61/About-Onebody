@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable, Iterable, List
+from functools import lru_cache
 
 from backend.app.graphs.chat.nodes import (
     assemble_prompt_context,
@@ -10,25 +10,14 @@ from backend.app.graphs.chat.nodes import (
     persist_session_turn,
     retrieve_relevant_memory,
 )
-from backend.app.graphs.chat.state import ChatState
+from backend.app.graphs.chat.state import ChatRuntimeContext, ChatState
+from backend.app.graphs.runtime import build_sequential_graph, get_checkpointer
 
 
-StateNode = Callable[[ChatState], ChatState]
-
-
-class SequentialChatGraph:
-    def __init__(self, nodes: Iterable[StateNode]) -> None:
-        self.nodes: List[StateNode] = list(nodes)
-
-    def invoke(self, state: ChatState) -> ChatState:
-        current = dict(state)
-        for node in self.nodes:
-            current = node(current)
-        return current
-
-
-def build_chat_graph() -> SequentialChatGraph:
-    return SequentialChatGraph(
+@lru_cache(maxsize=1)
+def build_chat_graph():
+    return build_sequential_graph(
+        ChatState,
         [
             load_agent_runtime,
             retrieve_relevant_memory,
@@ -36,5 +25,7 @@ def build_chat_graph() -> SequentialChatGraph:
             generate_response,
             persist_session_turn,
             enqueue_reflection,
-        ]
+        ],
+        checkpointer=get_checkpointer(),
+        context_schema=ChatRuntimeContext,
     )
